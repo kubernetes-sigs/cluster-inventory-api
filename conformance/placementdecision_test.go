@@ -18,7 +18,6 @@ package conformance
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,12 +26,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
-	clienttesting "k8s.io/client-go/testing"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	cpfake "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/fake"
 )
@@ -40,6 +37,8 @@ import (
 const (
 	testDecisions = "decisions"
 	testScheduler = "scheduler"
+	// testSampleSlice is how messages name sampleDecision("d", ...).
+	testSampleSlice = testDecisions + "/d"
 )
 
 func sampleDecision(name, scheduler string) *cp.PlacementDecision {
@@ -76,8 +75,8 @@ func decisionSlice(index int, profiles ...string) *cp.PlacementDecision {
 	return d
 }
 
-// decisionOptions serves both APIs and seeds two ClusterProfiles plus the given
-// decisions, so the same options can select either profile or both.
+// decisionOptions serves both APIs, seeds two ClusterProfiles plus the given
+// decisions, and selects the PlacementDecision profile with no claimed features.
 func decisionOptions(
 	t *testing.T,
 	decisions ...runtime.Object,
@@ -95,11 +94,15 @@ func decisionOptions(
 	})
 	o.DecisionNamespace = testDecisions
 	o.SchedulerName = testScheduler
+	o.APIs = []string{PlacementDecisionAPI}
+	o.SupportedFeatures = nil
 	return o, k, c
 }
 
 func TestUnitDefaultSelectionIsClusterProfile(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = nil
+	o.SupportedFeatures = SupportedFeatureNames()
 	reports, err := RunAll(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +117,6 @@ func TestUnitDefaultSelectionIsClusterProfile(t *testing.T) {
 
 func TestUnitPlacementDecisionRun(t *testing.T) {
 	o, k, c := decisionOptions(t, decisionSlice(1, "b"), decisionSlice(0, "a"), sampleDecision("other", testOther))
-	o.APIs = []string{PlacementDecisionAPI}
 	o.SupportedFeatures = featuresOf(placementDecisionCatalog)
 	r, err := Run(context.Background(), o)
 	if err != nil {
@@ -137,13 +139,7 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	if err = ValidateReport(r, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, actions := range [][]clienttesting.Action{k.Actions(), c.Actions()} {
-		for _, action := range actions {
-			if action.GetVerb() != "get" && action.GetVerb() != "list" {
-				t.Fatalf("observer wrote resources: %+v", action)
-			}
-		}
-	}
+	assertReadOnly(t, k, c)
 
 	r.Environment.ObservedDecisions = nil
 	if err = ValidateReport(r, true); err == nil {
@@ -151,50 +147,327 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	}
 }
 
-func TestUnitPlacementDecisionSetup(t *testing.T) {
+func TestUnitDecisionKeyMissingOnFirstSlice(t *testing.T) {
+	first := decisionSlice(0, "a")
+	delete(first.Labels, cp.DecisionKeyLabel)
+	o, _, _ := decisionOptions(t, first, decisionSlice(1, "b"))
+	r, err := Run(context.Background(), o)
+	if err == nil || r.Result != Partial {
+		t.Fatalf("unverified correlation: result=%s err=%v", r.Result, err)
+	}
+	check := findResult(t, r, CheckDecisionKeyCorrelation)
+	if check.Outcome != Skipped || !strings.Contains(check.Message, `decision-key "app"`) {
+		t.Fatalf("unverified key not identified: %+v", check)
+	}
+	if err := ValidateReport(r, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnitDecisionKeyCorrelation(t *testing.T) {
+	slice := func(name, key, index, revision string) *cp.PlacementDecision {
+		d := sampleDecision(name, testScheduler)
+		d.Decisions = []cp.ClusterDecision{}
+		d.Labels = map[string]string{}
+		if key != "" {
+			d.Labels[cp.DecisionKeyLabel] = key
+		}
+		if index != "" {
+			d.Labels[cp.DecisionIndexLabel] = index
+		}
+		if revision != "" {
+			d.Labels[decisionRevisionLabel] = revision
+		}
+		return d
+	}
+	first := slice("job-0", "job", "", "")
+	unkeyed := slice("job-1", "", "", "")
+	unkeyedFirst := slice("job-0", "", "", "")
+	otherKey := slice("job-1", "other", "", "")
+	emptyKey := slice("job-1", "", "", "")
+	emptyKey.Labels[cp.DecisionKeyLabel] = ""
 	for _, tc := range []struct {
-		name   string
-		change func(*Options, *kubefake.Clientset)
-		id     string
-		out    Outcome
+		name       string
+		claimNames bool
+		slices     []runtime.Object
+		outcome    Outcome
+		result     Result
+		message    string
 	}{
-		{"missing decision namespace", func(o *Options, k *kubefake.Clientset) {
-			o.DecisionNamespace = ""
-		}, CheckPlacementDecisionAPIAvailability, Unknown},
-		{"ClusterProfile feature claimed", func(o *Options, k *kubefake.Clientset) {
-			o.SupportedFeatures = []string{Joined}
-		}, CheckPlacementDecisionAPIAvailability, Unknown},
-		{"API not served", func(o *Options, k *kubefake.Clientset) {
-			k.Resources[0].APIResources = k.Resources[0].APIResources[:1]
-		}, CheckPlacementDecisionAPIAvailability, Failed},
-		{"cluster scoped API", func(o *Options, k *kubefake.Clientset) {
-			k.Resources[0].APIResources[1].Namespaced = false
-		}, CheckPlacementDecisionNamespaced, Failed},
+		{"names establish a decision with no keys", true,
+			[]runtime.Object{unkeyedFirst, unkeyed}, Failed, Failure, "job-1"},
+		{"one named slice is missing its key", true,
+			[]runtime.Object{first, unkeyed}, Failed, Failure, "job-1"},
+		{"one named slice has an empty key", true,
+			[]runtime.Object{first, emptyKey}, Failed, Failure, "job-1"},
+		{"named slices disagree on their key", true,
+			[]runtime.Object{first, otherKey}, Failed, Failure, "job-1"},
+		{"similar names alone do not correlate independent decisions", false,
+			[]runtime.Object{first, otherKey}, Passed, Success, ""},
+		{"one slice needs no key or index", true, []runtime.Object{unkeyedFirst}, Passed, Success, ""},
+		{"same base in separate revisions", true,
+			[]runtime.Object{slice("job-0", "before", "", "old"), slice("job-1", "after", "", "new")}, Passed, Success, ""},
+		{"a middle index could belong to a different decision", false, []runtime.Object{
+			slice("job-0", "job", "0", ""), slice("job-2", "job", "2", ""),
+			slice("job-1", "other", "1", ""), slice("other-0", "other", "0", ""),
+		}, Skipped, Partial, "index 1"},
+		{"a named violation takes precedence over a gap", true, []runtime.Object{
+			first, otherKey, slice("pending-2", "pending", "2", ""),
+		}, Failed, Failure, "job-1"},
+		{"a shared key spans a revision change", false, []runtime.Object{
+			slice("job-0", "job", "0", "new"), slice("job-1", "job", "1", "old"),
+		}, Passed, Success, ""},
+		{"a named slice at index 3 cannot account for missing index 1", true, []runtime.Object{
+			slice("job-0", "job", "0", ""), slice("job-2", "job", "2", ""), slice("job-3", "job", "", ""),
+		}, Skipped, Partial, "index 1"},
+		{"names without index labels impose no ordering", true, []runtime.Object{
+			slice("job-3", "job", "", ""), slice("job-5", "job", "", ""),
+		}, Passed, Success, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o, k, _ := decisionOptions(t, sampleDecision("d", testScheduler))
-			o.APIs = []string{PlacementDecisionAPI}
-			o.SupportedFeatures = nil
-			tc.change(&o, k)
+			o, _, _ := decisionOptions(t, tc.slices...)
+			if tc.claimNames {
+				o.SupportedFeatures = []string{DeterministicSliceNames}
+			}
 			r, err := Run(context.Background(), o)
-			if err == nil || findResult(t, r, tc.id).Outcome != tc.out {
-				t.Fatalf("err=%v check=%+v", err, findResult(t, r, tc.id))
+			check := findResult(t, r, CheckDecisionKeyCorrelation)
+			if check.Outcome != tc.outcome || !strings.Contains(check.Message, tc.message) ||
+				r.Result != tc.result || (err == nil) != (tc.result == Success) {
+				t.Fatalf("key check=%+v, result=%s, err=%v", check, r.Result, err)
 			}
 		})
 	}
+}
 
-	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
-	o.APIs = []string{PlacementDecisionAPI}
-	o.SupportedFeatures = []string{Joined}
-	if _, err := Run(context.Background(), o); err == nil ||
-		!strings.Contains(err.Error(), `"Joined" is not offered by the selected profiles`) {
-		t.Fatalf("feature of an unselected profile: %v", err)
+func TestUnitPlacementDecisionRevisions(t *testing.T) {
+	makeSlice := func(revision string, index int) *cp.PlacementDecision {
+		d := decisionSlice(index, "a")
+		d.Name = revision + "-" + strconv.Itoa(index)
+		d.Labels[decisionRevisionLabel] = revision
+		return d
+	}
+	for _, tc := range []struct {
+		name   string
+		slices []runtime.Object
+		want   Result
+	}{
+		{"shared target across single-slice revisions", []runtime.Object{makeSlice("old", 0), makeSlice("new", 0)}, Partial},
+		{"duplicate target within revision", []runtime.Object{makeSlice("new", 0), makeSlice("new", 1)}, Failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t, tc.slices...)
+			o.SupportedFeatures = []string{OrderedDecisionSlices, DeterministicSliceNames}
+			r, _ := Run(context.Background(), o)
+			if r.Result != tc.want {
+				t.Fatalf("result %s, want %s: %+v", r.Result, tc.want, r.Profiles[0].Tests)
+			}
+			if tc.want == Failure && findResult(t, r, CheckReferenceUniqueness).Outcome != Failed {
+				t.Fatal("duplicate in the same revision was not reported")
+			}
+			if tc.want == Partial && findResult(t, r, CheckReferenceUniqueness).Outcome != Passed {
+				t.Fatal("shared target across revisions was reported as a duplicate")
+			}
+		})
+	}
+}
+
+func TestUnitOrderedSlicesNeedMultiSliceEvidence(t *testing.T) {
+	first, second := decisionSlice(0, "a"), decisionSlice(1, "b")
+	first.Labels[decisionRevisionLabel] = "old"
+	second.Labels[decisionRevisionLabel] = "new"
+	for _, tc := range []struct {
+		name    string
+		objects []runtime.Object
+		request bool
+		order   Outcome
+		result  Result
+	}{
+		{"one slice", []runtime.Object{first}, true, Skipped, Partial},
+		{"one slice without a claim", []runtime.Object{first}, false, Skipped, Success},
+		{"rolling revision", []runtime.Object{first, second}, true, Skipped, Partial},
+		{"gap across all revisions", []runtime.Object{first, decisionSlice(2, "b")}, true, Failed, Failure},
+		{"complete ordered revision", []runtime.Object{decisionSlice(0, "a"), decisionSlice(1, "b")}, true, Passed, Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t, tc.objects...)
+			if tc.request {
+				o.SupportedFeatures = []string{OrderedDecisionSlices}
+			}
+			r, _ := Run(context.Background(), o)
+			if got := findResult(t, r, CheckDecisionIndexOrdering); got.Outcome != tc.order || r.Result != tc.result {
+				t.Fatalf("ordering=%+v, result=%s", got, r.Result)
+			}
+		})
+	}
+}
+
+func TestUnitDecisionChecksUseClaimedNamesAndKeys(t *testing.T) {
+	for _, key := range []string{"other", ""} {
+		t.Run("second-key="+key, func(t *testing.T) {
+			first, second := decisionSlice(0, "a"), decisionSlice(1, "a")
+			second.Labels[cp.DecisionKeyLabel] = key
+			second.Labels[cp.PlacementKeyLabel] = "other-workload"
+			o, _, _ := decisionOptions(t, first, second)
+			o.SupportedFeatures = []string{DeterministicSliceNames, OrderedDecisionSlices, WorkloadScopedDecisions}
+			r, _ := Run(context.Background(), o)
+			for id, want := range map[string]Outcome{
+				CheckDecisionKeyCorrelation: Failed, CheckReferenceUniqueness: Failed,
+				CheckPlacementKeyPresence: Failed, CheckDecisionIndexOrdering: Passed, CheckSliceNameMatchesIndex: Passed,
+			} {
+				if got := findResult(t, r, id); got.Outcome != want {
+					t.Errorf("%s: got %+v, want %s", id, got, want)
+				}
+			}
+			if r.Result != Failure {
+				t.Errorf("overall result = %s", r.Result)
+			}
+		})
+	}
+}
+
+func TestUnitWorkloadScopedDecisionsCanCoexistWithReusableDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		secondKey  string
+		emptyLabel bool
+		outcome    Outcome
+		result     Result
+	}{
+		{"reusable", false, Passed, Success},
+		{"app", false, NotSupported, Failure},
+		{"empty-label", true, NotSupported, Failure},
+	} {
+		t.Run(tc.secondKey, func(t *testing.T) {
+			workload, other := decisionSlice(0, "a"), decisionSlice(1, "b")
+			other.Labels[cp.DecisionKeyLabel] = tc.secondKey
+			delete(other.Labels, cp.PlacementKeyLabel)
+			if tc.emptyLabel {
+				other.Labels[cp.PlacementKeyLabel] = ""
+			}
+			delete(other.Labels, cp.DecisionIndexLabel)
+			o, _, _ := decisionOptions(t, workload, other)
+			o.SupportedFeatures = []string{WorkloadScopedDecisions}
+			r, _ := Run(context.Background(), o)
+			if got := findResult(t, r, CheckPlacementKeyPresence); got.Outcome != tc.outcome || r.Result != tc.result {
+				t.Fatalf("placement key=%+v, result=%s", got, r.Result)
+			}
+		})
+	}
+}
+
+func TestUnitSliceCanConnectTwoDecisionGroups(t *testing.T) {
+	first, second, link := decisionSlice(0, "a"), decisionSlice(0, "a"), decisionSlice(1, "b")
+	first.Name, second.Name, link.Name = "alpha-0", "beta-0", "beta-1"
+	second.Labels[cp.DecisionKeyLabel] = "other"
+	o, _, _ := decisionOptions(t, first, second, link)
+	o.SupportedFeatures = []string{DeterministicSliceNames}
+	r, _ := Run(context.Background(), o)
+	duplicates := findResult(t, r, CheckReferenceUniqueness)
+	if duplicates.Outcome != Failed || !strings.Contains(duplicates.Message, "alpha-0") ||
+		!strings.Contains(duplicates.Message, "beta-0") {
+		t.Fatalf("expected duplicate target across the connected slices: %+v", duplicates)
+	}
+}
+
+func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
+	for _, labeled := range []bool{false, true} {
+		t.Run("index-label="+strconv.FormatBool(labeled), func(t *testing.T) {
+			first, second := decisionSlice(0, "a"), decisionSlice(1, "b")
+			first.Name, second.Name = "job-000", "job-001"
+			features := []string{DeterministicSliceNames}
+			if labeled {
+				first.Labels[cp.DecisionIndexLabel] = "00"
+				features = append(features, OrderedDecisionSlices)
+			} else {
+				delete(first.Labels, cp.DecisionIndexLabel)
+				delete(second.Labels, cp.DecisionIndexLabel)
+			}
+			o, _, _ := decisionOptions(t, first, second)
+			o.SupportedFeatures = features
+			r, err := Run(context.Background(), o)
+			if got := findResult(t, r, CheckSliceNameMatchesIndex); got.Outcome != Passed || r.Result != Success || err != nil {
+				t.Fatalf("name check=%+v, result=%s, err=%v", got, r.Result, err)
+			}
+		})
+	}
+}
+
+func TestUnitSliceNamesIdentifyDistinctPositions(t *testing.T) {
+	first, alias := decisionSlice(0, "a"), decisionSlice(0, "b")
+	first.Name, alias.Name = "job-0", "job-00"
+	delete(first.Labels, cp.DecisionIndexLabel)
+	delete(alias.Labels, cp.DecisionIndexLabel)
+	for _, tc := range []struct {
+		revision string
+		outcome  Outcome
+		result   Result
+	}{
+		{"old", NotSupported, Failure},
+		{"new", Passed, Success},
+	} {
+		t.Run(tc.revision, func(t *testing.T) {
+			first.Labels[decisionRevisionLabel] = "old"
+			alias.Labels[decisionRevisionLabel] = tc.revision
+			o, _, _ := decisionOptions(t, first, alias)
+			o.SupportedFeatures = []string{DeterministicSliceNames}
+			r, _ := Run(context.Background(), o)
+			names := findResult(t, r, CheckSliceNameMatchesIndex)
+			if names.Outcome != tc.outcome || r.Result != tc.result {
+				t.Fatalf("names=%+v, result=%s", names, r.Result)
+			}
+		})
+	}
+}
+
+func TestUnitUnimplementedPlacementDecisionCheck(t *testing.T) {
+	o, _, _ := decisionOptions(t, decisionSlice(0, "a"))
+	check, err := observePlacementDecisions(context.Background(), o, &ConformanceReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{ScopeDecision, ScopeAPI} {
+		req := Requirement{ID: "UnimplementedCheck", Scope: scope}
+		if result := check(req); result.Outcome != Unknown {
+			t.Errorf("unimplemented %s check returned %s", scope, result.Outcome)
+		}
+	}
+}
+
+func TestUnitPlacementDecisionSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		change        func(*Options, *kubefake.Clientset)
+		id            string
+		out           Outcome
+		errorContains string
+	}{
+		{"missing decision namespace", func(o *Options, k *kubefake.Clientset) {
+			o.DecisionNamespace = ""
+		}, CheckPlacementDecisionAPIAvailability, Unknown, "decision-namespace is required"},
+		{"ClusterProfile feature claimed", func(o *Options, k *kubefake.Clientset) {
+			o.SupportedFeatures = []string{Joined}
+		}, CheckPlacementDecisionAPIAvailability, Unknown, `"Joined" is not offered by the selected profiles`},
+		{"API not served", func(o *Options, k *kubefake.Clientset) {
+			k.Resources[0].APIResources = k.Resources[0].APIResources[:1]
+		}, CheckPlacementDecisionAPIAvailability, Failed, ""},
+		{"cluster scoped API", func(o *Options, k *kubefake.Clientset) {
+			k.Resources[0].APIResources[1].Namespaced = false
+		}, CheckPlacementDecisionNamespaced, Failed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, k, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+			tc.change(&o, k)
+			r, err := Run(context.Background(), o)
+			if err == nil || !strings.Contains(err.Error(), tc.errorContains) || findResult(t, r, tc.id).Outcome != tc.out {
+				t.Fatalf("err=%v check=%+v", err, findResult(t, r, tc.id))
+			}
+		})
 	}
 }
 
 func TestUnitBothProfilesWritePerAPIReports(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
 	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.SupportedFeatures = SupportedFeatureNames()
 	if _, err := RunAll(context.Background(), o); err == nil ||
 		!strings.Contains(err.Error(), "per-api") {
 		t.Fatalf("several profiles were written to one report: %v", err)
@@ -237,8 +510,6 @@ func TestUnitBothProfilesWritePerAPIReports(t *testing.T) {
 
 func TestUnitReportValidatedAgainstItsOwnProfile(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
-	o.APIs = []string{PlacementDecisionAPI}
-	o.SupportedFeatures = nil
 	r, err := Run(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +548,10 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		d.Name = name
 		return d
 	}
+	unindexed := func(d *cp.PlacementDecision) *cp.PlacementDecision {
+		delete(d.Labels, cp.DecisionIndexLabel)
+		return d
+	}
 	for _, tc := range []struct {
 		name      string
 		decisions []runtime.Object
@@ -302,13 +577,8 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "ClusterProfiles cannot be listed",
 			decisions: []runtime.Object{decisionSlice(0, "a")},
-			change: func(o *Options, c *cpfake.Clientset) {
-				c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
-					resource := cp.ClusterProfileSchemeGroupVersionResource.GroupResource()
-					return true, nil, apierrors.NewForbidden(resource, "", errors.New("denied"))
-				})
-			},
-			id: CheckReferenceResolution, out: Unknown, message: "Cannot list ClusterProfiles in inventory",
+			change:    func(o *Options, c *cpfake.Clientset) { denyProfileList(c) },
+			id:        CheckReferenceResolution, out: Unknown, message: "Cannot list ClusterProfiles in inventory",
 		},
 		{
 			name:      "ClusterProfile listed in two slices",
@@ -336,6 +606,16 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			id:        CheckDecisionKeyCorrelation, out: Passed,
 		},
 		{
+			name:      "only later slices share a key",
+			decisions: []runtime.Object{decisionSlice(1, "a"), decisionSlice(2, "b")},
+			id:        CheckDecisionKeyCorrelation, out: Skipped,
+		},
+		{
+			name:      "first slice shares the key but has no index",
+			decisions: []runtime.Object{unindexed(decisionSlice(0, "a")), decisionSlice(1, "b")},
+			id:        CheckDecisionKeyCorrelation, out: Passed,
+		},
+		{
 			name:      "single slice without labels",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
 			id:        CheckDecisionKeyCorrelation, out: Passed,
@@ -356,18 +636,20 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			id:        CheckDecisionIndexOrdering, out: Failed, message: "decision-index 1 is missing",
 		},
 		{
-			name: "slice without decision-index in an ordered decision",
-			decisions: []runtime.Object{decisionSlice(0, "a"), func() runtime.Object {
-				d := decisionSlice(1, "b")
-				delete(d.Labels, cp.DecisionIndexLabel)
-				return d
-			}()},
-			id: CheckDecisionIndexOrdering, out: Failed, message: "has no decision-index",
+			name:      "slice without decision-index in an ordered decision",
+			decisions: []runtime.Object{decisionSlice(0, "a"), unindexed(decisionSlice(1, "b"))},
+			id:        CheckDecisionIndexOrdering, out: Failed, message: "has no decision-index",
 		},
 		{
 			name:      "decision-index that consumers cannot sort",
-			decisions: []runtime.Object{labeled(decisionSlice(0, "a"), cp.DecisionIndexLabel, "01")},
+			decisions: []runtime.Object{labeled(decisionSlice(0, "a"), cp.DecisionIndexLabel, "1a")},
 			id:        CheckDecisionIndexOrdering, out: Failed, message: "not a non-negative integer",
+		},
+		{
+			name: "padded and unpadded labels identify the same slice index",
+			decisions: []runtime.Object{decisionSlice(0), decisionSlice(1, "a"),
+				labeled(decisionSlice(2, "b"), cp.DecisionIndexLabel, "01")},
+			id: CheckDecisionIndexOrdering, out: Failed, message: "decision-index 1 is on",
 		},
 		{
 			name:      "no decision-index",
@@ -382,18 +664,43 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "no placement-key",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
-			id:        CheckPlacementKeyPresence, out: NotSupported, message: "decisions/d",
+			id:        CheckPlacementKeyPresence, out: NotSupported, message: "No decision uses placement-key",
 		},
 		{
 			name:      "no schedulerName",
 			decisions: []runtime.Object{sampleDecision("d", "")},
 			change:    func(o *Options, c *cpfake.Clientset) { o.SchedulerName = "" },
-			id:        CheckSchedulerNamePresence, out: NotSupported, message: "decisions/d",
+			id:        CheckSchedulerNamePresence, out: NotSupported, message: testSampleSlice,
+		},
+		{
+			name:      "no decision entries to verify a reason",
+			decisions: []runtime.Object{decisionSlice(0)},
+			id:        CheckDecisionReasonPresence, out: Skipped, message: "No decision entries",
+		},
+		{
+			name:      "reason observed alongside an empty slice",
+			decisions: []runtime.Object{decisionSlice(0), decisionSlice(1, "b")},
+			id:        CheckDecisionReasonPresence, out: Passed,
 		},
 		{
 			name:      "decision without a reason",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
-			id:        CheckDecisionReasonPresence, out: NotSupported, message: "decisions/d",
+			id:        CheckDecisionReasonPresence, out: NotSupported, message: testSampleSlice,
+		},
+		{
+			name:      "slice names with no index labels",
+			decisions: []runtime.Object{unindexed(decisionSlice(0, "a")), unindexed(decisionSlice(1, "b"))},
+			id:        CheckSliceNameMatchesIndex, out: Passed,
+		},
+		{
+			name:      "unindexed slice has a different base",
+			decisions: []runtime.Object{decisionSlice(0, "a"), renamed(unindexed(decisionSlice(1, "b")), "other-1")},
+			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/other-1",
+		},
+		{
+			name:      "unindexed slice has a non-numeric suffix",
+			decisions: []runtime.Object{renamed(unindexed(decisionSlice(0, "a")), "app-last")},
+			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/app-last",
 		},
 		{
 			name:      "name does not match decision-index",
@@ -413,7 +720,6 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _, c := decisionOptions(t, tc.decisions...)
-			o.APIs = []string{PlacementDecisionAPI}
 			o.SupportedFeatures = featuresOf(placementDecisionCatalog)
 			o.RunMode = Development
 			if tc.change != nil {
@@ -439,7 +745,6 @@ func TestUnitOCMShapedDecisions(t *testing.T) {
 		return d
 	}
 	o, _, _ := decisionOptions(t, ocm("app-decision-1", "a"), ocm("app-decision-2", "b"))
-	o.APIs = []string{PlacementDecisionAPI}
 	o.SupportedFeatures = []string{WorkloadScopedDecisions, SchedulerName}
 	o.RunMode = Development
 	r, err := Run(context.Background(), o)

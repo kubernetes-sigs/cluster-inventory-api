@@ -231,15 +231,19 @@ func WriteReports(dir string, formats []string, perAPI bool, r ConformanceReport
 	if err := validateFormats(formats); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
 	base := "report"
 	if perAPI {
 		if len(r.Profiles) != 1 {
 			return errors.New("per-api output requires a report with exactly one profile")
 		}
-		base += "-" + strings.ToLower(r.Profiles[0].API)
+		p, ok := lookupProfile(r.Profiles[0].Name)
+		if !ok || p.api != r.Profiles[0].API {
+			return errors.New("per-api output requires a registered profile and matching API")
+		}
+		base += "-" + strings.ToLower(p.api)
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
 	}
 	for _, format := range slices.Compact(slices.Clone(formats)) {
 		var data bytes.Buffer

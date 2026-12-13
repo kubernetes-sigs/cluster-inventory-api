@@ -66,29 +66,41 @@ test setup must establish that correspondence.
 
 This profile observes the PlacementDecisions a scheduler publishes in the
 selected decision namespace, optionally narrowed to one `schedulerName`. A
-decision is the set of slices sharing a `multicluster.x-k8s.io/decision-key`, or
-a single slice without one.
+decision can span multiple slices with the same `multicluster.x-k8s.io/decision-key`.
+During a reschedule, the suite checks key correlation across revisions. It checks
+target uniqueness and slice ordering within each key and `multicluster.x-k8s.io/decision-revision`,
+so the same ClusterProfile can appear in both the old and new results.
 
 | Checks | Objects inspected | Requirement |
 | --- | --- | --- |
 | API availability and namespace scope | API discovery and access to the decision namespace | Required |
 | ClusterProfile reference resolution | Every `clusterProfileRef`, in the namespace it names or else the decision's own | Names an existing ClusterProfile |
 | ClusterProfile reference uniqueness | All slices of a decision | Each ClusterProfile listed at most once |
-| Decision key correlation | Slices carrying `decision-key` or `decision-index` | A slice with `decision-index` above 0 has a non-empty `decision-key` |
+| Decision key correlation | Published keys and indexes, plus slice names when `DeterministicSliceNames` is claimed | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
 
-A decision-index above 0 shows that a decision spans several slices, which the
-KEP requires to share a `decision-key`. A single slice needs neither label.
+A single-slice decision needs neither label. A positive `decision-index` proves
+that a slice belongs to a multi-slice decision, so an empty or missing key on
+that slice fails the check. If key `job` has indexes 0 and 2 and the observer
+cannot identify slice 1 with that key, the check is skipped. This gives an
+otherwise passing report a partial result even when ordering is unclaimed.
+
+When the scheduler claims `DeterministicSliceNames`, names such as `job-0` and
+`job-1` in the same revision identify slices of one decision. Missing or
+different keys on those slices fail the check even if both omit the index label.
+The observer also checks the identified slices together for duplicate targets,
+ordering, and workload labels.
+If a slice has a key and omits the index label, its name can also confirm its
+position when another slice publishes an index.
 
 #### Out of scope for PlacementDecision
 
-- Slices of one decision that carry no labels, or different keys without
-  `decision-index`: only the scheduler knows they belong together.
+- Without a claimed naming scheme, similarly named objects alone cannot establish
+  that they belong to the same decision.
 - Lifecycle over time: creating or deleting slices as decisions change, and
   deleting every slice when a decision ends.
 - Consumer behavior, including treating decisions as read only.
-- Stable ordering of `decisions` to reduce churn, and `decision-revision`, which
-  the KEP describes for consumers but does not define.
+- Stable ordering of `decisions` to reduce churn.
 - Decision groups, proposed in
   [enhancements#6452](https://github.com/kubernetes/enhancements/pull/6452) and not
   part of the pinned revision.
@@ -189,15 +201,17 @@ PlacementDecision features:
 
 | Feature | What the suite checks |
 | --- | --- |
-| `OrderedDecisionSlices` | Within a decision that uses `decision-index`, every slice has one and the values run 0, 1, 2, ... without gaps or duplicates |
-| `WorkloadScopedDecisions` | Every slice carries a non-empty `placement-key`, the same on all slices of a decision |
+| `OrderedDecisionSlices` | At least one revision contains multiple indexed slices. In a revision using `decision-index`, every slice has one and the values run 0, 1, 2, ... without gaps or duplicates. |
+| `WorkloadScopedDecisions` | At least one decision uses `placement-key`. Within each decision using it, every slice carries the same non-empty value. Independent decisions can omit the label. |
 | `SchedulerName` | Every slice reports `schedulerName` |
-| `DecisionReason` | Every decision entry reports a `reason` |
-| `DeterministicSliceNames` | Slices that carry `decision-index` are named `<base>-<decision-index>`, with one base per decision |
+| `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
+| `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. |
 
-`OrderedDecisionSlices` is a SHOULD in the KEP, so a broken ordering is reported as
-failed even when unclaimed; it affects the result only when claimed. A gap or
-duplicate can also mean the snapshot was taken during a reschedule.
+Ordering deviations affect the overall result when the scheduler claims
+`OrderedDecisionSlices`. A single slice at index 0 leaves ordering unverified.
+During a reschedule, if an earlier index is visible only in another revision
+of the same key, the observer skips the ordering check. Duplicate indexes
+within one revision still fail.
 
 #### Suite Level Options
 
@@ -377,14 +391,16 @@ layout, reproduction requirements, and matrix generation commands.
 
 ## Contributing to Conformance
 
-Conformance requirements and supported feature names are defined in
-[catalog.go](catalog.go), with observation logic in [checks.go](checks.go).
+ClusterProfile requirements and features are defined in [catalog.go](catalog.go),
+with observation logic in [checks.go](checks.go). PlacementDecision requirements,
+features, and checks are in [placementdecision.go](placementdecision.go).
 Each requirement records its specification reference, level, and scope. Add
 checks for requirements supported by the referenced specification and keep
 implementation-specific setup in the implementation's test suite.
 
 When changing a check, cover conforming and non-conforming observations, missing
-prerequisites, and access errors in [suite_test.go](suite_test.go). Changes to
+prerequisites, and access errors in [suite_test.go](suite_test.go) for ClusterProfile
+or [placementdecision_test.go](placementdecision_test.go) for PlacementDecision. Changes to
 report acceptance or matrix generation belong in [report_test.go](report_test.go).
 Keep the observer read-only and preserve the distinction between a failed check
 and an environment that prevents verification.

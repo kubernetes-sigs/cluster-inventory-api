@@ -221,8 +221,9 @@ The command validates every YAML report under the selected directory before
 writing output. A report with an unknown catalog or an invalid result aborts
 generation. Use the suite matching the reports' catalog.
 
-Rows retain implementation versions, modes, inventories, and run dates, grouped
-by exact profile, specification, suite, and API revisions. Partial results remain partial;
-unclaimed features remain unclaimed. Links are relative to `--reports-dir`, so a
-saved matrix belongs at the root of that report directory. Generating a matrix
-does not upload results or publish a website.
+Rows show the inventory namespace for ClusterProfile or the decision namespace
+for PlacementDecision, along with the implementation version, mode, and run date.
+Rows are grouped by exact profile, specification, suite, and API revisions.
+The matrix identifies partial results and unclaimed features. Links are relative
+to `--reports-dir`, so a saved matrix belongs at the root of that report directory.
+Generating a matrix does not upload results or publish a website.
