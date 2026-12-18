@@ -69,14 +69,17 @@ selected decision namespace, optionally narrowed to one `schedulerName`. A
 decision can span multiple slices with the same `multicluster.x-k8s.io/decision-key`.
 During a reschedule, the suite checks key correlation across revisions. It checks
 target uniqueness and slice ordering within each key and `multicluster.x-k8s.io/decision-revision`,
-so the same ClusterProfile can appear in both the old and new results.
+so the same ClusterProfile can appear in both the old and new results. KEP-5313 names
+`decision-revision` once, as a value consumers SHOULD group slices by. It does not define the
+label or ask producers to set it, so the suite treats slices with equal values as one revision,
+as the scheduler published them.
 
 | Checks | Objects inspected | Requirement |
 | --- | --- | --- |
 | API availability and namespace scope | API discovery and access to the decision namespace | Required |
 | ClusterProfile reference resolution | Every `clusterProfileRef`, in the namespace it names or else the decision's own | Names an existing ClusterProfile |
 | ClusterProfile reference uniqueness | All slices of a decision | Each ClusterProfile listed at most once |
-| Decision key correlation | Published keys and indexes, plus slice names when `DeterministicSliceNames` is claimed | All slices of a multi-slice decision share the same non-empty `decision-key` |
+| Decision key correlation | Published keys and indexes | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
 
 A single-slice decision needs neither label. A positive `decision-index` proves
@@ -85,18 +88,16 @@ that slice fails the check. If key `job` has indexes 0 and 2 and the observer
 cannot identify slice 1 with that key, the check is skipped. This gives an
 otherwise passing report a partial result even when ordering is unclaimed.
 
-When the scheduler claims `DeterministicSliceNames`, names such as `job-0` and
-`job-1` in the same revision identify slices of one decision. Missing or
-different keys on those slices fail the check even if both omit the index label.
-The observer also checks the identified slices together for duplicate targets,
-ordering, and workload labels.
-If a slice has a key and omits the index label, its name can also confirm its
-position when another slice publishes an index.
+Only `DeterministicSliceNames` groups slices by name as well as by key. Within
+one revision, a consumer grouping by name would combine `job-0` and `job-1`
+even if their `decision-key` values were `east` and `west`. The naming check
+reports this conflict as `not-supported`. It affects the overall result only
+when the scheduler claims the feature.
 
 #### Out of scope for PlacementDecision
 
-- Without a claimed naming scheme, similarly named objects alone cannot establish
-  that they belong to the same decision.
+- Similarly named objects alone do not show that slices belong to the same decision,
+  so names are used only by the `DeterministicSliceNames` check.
 - Lifecycle over time: creating or deleting slices as decisions change, and
   deleting every slice when a decision ends.
 - Consumer behavior, including treating decisions as read only.
@@ -206,6 +207,11 @@ PlacementDecision features:
 | `SchedulerName` | Every slice reports `schedulerName` |
 | `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
 | `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. |
+
+The naming check ignores a single-slice decision such as `app-last` when it has
+neither a numeric suffix nor a `decision-index` label. If that leaves no names
+to verify, the check is skipped. An otherwise passing run is then `partial`
+when the scheduler claims `DeterministicSliceNames`.
 
 Ordering deviations affect the overall result when the scheduler claims
 `OrderedDecisionSlices`. A single slice at index 0 leaves ordering unverified.
