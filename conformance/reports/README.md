@@ -155,6 +155,13 @@ metadata, and recomputes counts and aggregate results. It accepts the catalog
 compiled into that suite; use the matching suite for a report from another
 catalog. Do not modify the report to make it pass validation.
 
+For PlacementDecision, `environment.observedDecisions` identifies the slices
+selected for reference checks. See [PlacementDecision selection](../README.md#placementdecision-producer)
+for how other slices affect index gaps and naming conflicts.
+The validator checks the recorded results and references.
+Reproducing the ordering and naming checks requires the namespace contents
+at the time of the run.
+
 ### Reports rules
 
 | Acceptance condition | Reason |
