@@ -111,6 +111,7 @@ func TestUnitMatrixComparabilityAndPartial(t *testing.T) {
 	s := out.String()
 	if strings.Count(s, "## multicluster.x-k8s.io/v1alpha2") != 2 || !strings.Contains(s, "| partial |") ||
 		!strings.Contains(s, "| success |") ||
+		!strings.Contains(s, "| Result | Inventory |") ||
 		!strings.Contains(s, "first/report.yaml") {
 		t.Fatalf("unexpected matrix:\n%s", s)
 	}
@@ -140,5 +141,44 @@ func TestUnitReadReportRejectsAmbiguousDocuments(t *testing.T) {
 		if _, err := ReadReport(path); err == nil {
 			t.Fatalf("accepted ambiguous report %q", data)
 		}
+	}
+}
+
+func TestUnitPerAPIOutputRejectsUnknownProfileOrMismatchedAPI(t *testing.T) {
+	for _, profile := range []ProfileReport{
+		{Name: ProducerProfile, API: "UnknownAPI"},
+		{Name: ProducerProfile, API: PlacementDecisionAPI},
+		{Name: "UNKNOWN-PROFILE", API: ClusterProfileAPI},
+	} {
+		dir := t.TempDir()
+		r := ConformanceReport{Profiles: []ProfileReport{profile}}
+		if err := WriteReports(dir, []string{ReportFormatYAML}, true, r); err == nil {
+			t.Fatalf("accepted profile %q and API %q", profile.Name, profile.API)
+		}
+		files, err := os.ReadDir(dir)
+		if err != nil || len(files) != 0 {
+			t.Fatalf("unexpected report output: %v, err=%v", files, err)
+		}
+	}
+}
+
+func TestUnitHTMLReportIdentifiesPlacementDecisionOnSetupFailure(t *testing.T) {
+	o, _, _ := decisionOptions(t)
+	o.DecisionNamespace = ""
+	r, err := Run(context.Background(), o)
+	if err == nil {
+		t.Fatal("expected a setup error")
+	}
+	dir := t.TempDir()
+	if err := WriteReports(dir, []string{ReportFormatHTML}, false, r); err != nil {
+		t.Fatal(err)
+	}
+	html, err := os.ReadFile(filepath.Join(dir, "report.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(html), "Scheduler:") || strings.Contains(string(html), "Manager:") ||
+		strings.Contains(string(html), "registration lifecycle") {
+		t.Error("setup failure report uses ClusterProfile metadata")
 	}
 }

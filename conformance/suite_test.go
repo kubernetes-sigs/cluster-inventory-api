@@ -123,6 +123,24 @@ func findResult(t *testing.T, r ConformanceReport, id string) TestResult {
 	return TestResult{}
 }
 
+func assertReadOnly(t *testing.T, k *kubefake.Clientset, c *cpfake.Clientset) {
+	t.Helper()
+	for _, actions := range [][]clienttesting.Action{k.Actions(), c.Actions()} {
+		for _, action := range actions {
+			if action.GetVerb() != "get" && action.GetVerb() != "list" {
+				t.Fatalf("observer wrote resources: %+v", action)
+			}
+		}
+	}
+}
+
+func denyProfileList(c *cpfake.Clientset) {
+	c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
+		resource := cp.ClusterProfileSchemeGroupVersionResource.GroupResource()
+		return true, nil, apierrors.NewForbidden(resource, "", errors.New("denied"))
+	})
+}
+
 func TestUnitRunObservesWithoutWriting(t *testing.T) {
 	o, k, c := sampleOptions(sampleProfile("a", testInventory, "id-a"), sampleProfile("b", testInventory, "id-b"))
 	o.ExpectedClusters = 2
@@ -136,13 +154,7 @@ func TestUnitRunObservesWithoutWriting(t *testing.T) {
 	if err = ValidateReport(r, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, actions := range [][]clienttesting.Action{k.Actions(), c.Actions()} {
-		for _, action := range actions {
-			if action.GetVerb() != "get" && action.GetVerb() != "list" {
-				t.Fatalf("observer wrote resources: %+v", action)
-			}
-		}
-	}
+	assertReadOnly(t, k, c)
 	if len(o.ReportFormats) != 0 || o.Implementation.Mode != "default" {
 		t.Fatal("options were mutated")
 	}
@@ -167,10 +179,7 @@ func TestUnitReadOnlyFailuresAndScope(t *testing.T) {
 			k.Resources[0].APIResources[0].Namespaced = false
 		}, CheckNamespaced, Failed, Failure},
 		{"forbidden inventory", func(o *Options, k *kubefake.Clientset, c *cpfake.Clientset) {
-			c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
-				resource := cp.ClusterProfileSchemeGroupVersionResource.GroupResource()
-				return true, nil, apierrors.NewForbidden(resource, testInventory, errors.New("denied"))
-			})
+			denyProfileList(c)
 		}, CheckRepresentation, Unknown, Undetermined},
 		{"wrong manager", func(o *Options, k *kubefake.Clientset, c *cpfake.Clientset) {
 			o.ClusterManager = testOther
