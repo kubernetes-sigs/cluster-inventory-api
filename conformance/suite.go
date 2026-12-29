@@ -287,17 +287,27 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 		errs = append(errs, err)
 	}
 	if invalid != nil {
-		return reports, invalid
+		return reports, &inputError{invalid}
 	}
 	return reports, errors.Join(errs...)
 }
 
+// inputError identifies diagnostics produced before the first API request.
+// Keep them available to Go callers without replacing reports on disk.
+type inputError struct{ error }
+
+func (e *inputError) Unwrap() error { return e.error }
+
 // run observes one profile; invalid is a setup error already found in the options.
 func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceReport, error) {
 	report := newReport(o, p)
+	observing := false
 	abort := func(err error) (ConformanceReport, error) {
 		report.Errors = append(report.Errors, err.Error())
 		finish(&report)
+		if !observing {
+			err = &inputError{err}
+		}
 		return report, err
 	}
 	fillAll := func(state Outcome, message string) {
@@ -338,6 +348,7 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	if err != nil {
 		return failSetup(err)
 	}
+	observing = true
 	d := o.Kubernetes.Discovery()
 	if info, verr := serverVersion(ctx, d); verr == nil && info != nil {
 		report.Environment.KubernetesVersion = info.GitVersion
@@ -426,6 +437,11 @@ func RunConformance(t *testing.T, options Options) {
 		defer cancel()
 	}
 	reports, err := RunAll(ctx, o)
+	var invalid *inputError
+	if errors.As(err, &invalid) {
+		t.Errorf("%v (no reports written, any existing files are from an earlier run)", err)
+		return
+	}
 	for _, report := range reports {
 		if writeErr := WriteReports(o.ReportDirectory, o.ReportFormats, o.ReportPerAPI, report); writeErr != nil {
 			t.Errorf("write conformance report: %v", writeErr)

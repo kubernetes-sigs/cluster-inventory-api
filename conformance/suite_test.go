@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -703,6 +704,41 @@ func TestUnitLegacyFilters(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUnitInvalidInputsPreserveReports(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ arg, want string }{
+		{"--apis=UnknownAPI", "unknown API"},
+		{"--expected-clusters=-1", "expected-clusters must not be negative"},
+		{"--test-filter=(", "invalid test filter"},
+		{"--test-filter=NoSuchLabel", "no checks selected"},
+		{"--run-mode=submission", "implementation.project is required"},
+		{"--kubeconfig=missing", "load kubeconfig"},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "report.yaml")
+			const previous = "previous run"
+			if err := os.WriteFile(path, []byte(previous), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestConformance$",
+				"--namespace="+testInventory, "--report-format=yaml", "--report-dir="+dir, tc.arg)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "KUBECONFIG="+path)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("expected %q, got %v: %s", tc.want, err, out)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != previous {
+				t.Fatalf("expected the previous report, got %q, err=%v", data, err)
+			}
+		})
 	}
 }
 

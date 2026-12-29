@@ -373,8 +373,11 @@ capability rather than an additional normative requirement in the KEP.
 Precedence is `failure`, `unknown`, `partial`, then `success`. No selected checks
 produces `unknown` and a non-zero exit. A Go test exit code alone is not a
 conformance declaration; inspect the report's result and claimed features.
-The runner writes the report even when a check fails or verification is
-incomplete, and exits unsuccessfully for any result other than `success`.
+If the runner rejects the inputs or cannot initialize the clients, it leaves
+existing reports untouched. For example, a typo in `--apis` leaves the previous
+`report.yaml` in place. Once observation starts, the runner writes the report
+even when a check fails or verification is incomplete. It exits unsuccessfully
+for any result other than `success`.
 
 For access or discovery errors, check the kubeconfig and permissions before
 rerunning. If no selected profiles exist, verify registration, inventory
