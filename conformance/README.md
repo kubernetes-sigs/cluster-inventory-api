@@ -279,10 +279,10 @@ one revision still fail.
 | Option | Meaning |
 | --- | --- |
 | `--kubeconfig`, `--context` | Connection to the inventory cluster; standard Kubernetes loading rules apply when omitted |
-| `--namespace` | Required inventory namespace |
+| `--namespace` | Inventory namespace, required when ClusterProfile checks run |
 | `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
-| `--decision-namespace` | Namespace a scheduler publishes PlacementDecisions to; required when that profile is selected |
+| `--decision-namespace` | Namespace where a scheduler publishes PlacementDecisions, required when PlacementDecision checks run |
 | `--scheduler-name` | Select revisions containing a matching slice, including all slices with that key and revision. Empty or omitted selects all schedulers. |
 | `--apis`, `--profiles` | API/profile selection: `ClusterProfile`, `PlacementDecision` and `CLUSTERPROFILE-PRODUCER`, `PLACEMENTDECISION-PRODUCER`; defaults to the ClusterProfile producer |
 | `--supported-features` | Comma-separated Optional capabilities claimed by the implementation |
@@ -298,6 +298,12 @@ to a selected profile. Use `--test-filter` to select
 observer checks during development and Go test `-v` to control verbosity. Use
 `go test -run '^TestConformance$' . -args -help` from `conformance/` for all flags,
 including implementation and suite metadata.
+
+With `--apis ClusterProfile,PlacementDecision --report-output per-api`,
+adding `--test-filter PlacementDecision` runs only the PlacementDecision checks.
+Supply `--decision-namespace` for that run. You can omit `--namespace`, and the
+runner writes only the PlacementDecision report. A filter that matches no
+checks across the selected profiles fails the run.
 
 ### Integrating the Suite
 
@@ -342,7 +348,7 @@ For programmatic configuration, `RunConformance(t, options)` accepts per-run
 `Options`, including connection settings or explicit clients. `Run(ctx, options)`
 returns a typed report and an error without invoking Go test failure handlers;
 `RunAll(ctx, options)` does the same for several selected profiles and returns one
-report per profile.
+report per profile with matching checks.
 `RegisterFlags` configures an independent `flag.FlagSet`. The `TestConformance`
 entry point uses observer flags registered on `flag.CommandLine` at import time.
 

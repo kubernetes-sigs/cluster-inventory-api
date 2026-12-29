@@ -107,11 +107,8 @@ func selectProfiles(o Options) ([]profile, error) {
 }
 
 func validateOptions(o Options, selected []profile) error {
-	allowed := []string{}
+	allowed := make([]string, 0, len(selected))
 	for _, p := range selected {
-		if err := p.validateEnvironment(p.environment(o)); err != nil {
-			return err
-		}
 		allowed = append(allowed, p.features...)
 	}
 	if o.Timeout <= 0 {
@@ -270,19 +267,56 @@ func Run(ctx context.Context, options Options) (ConformanceReport, error) {
 	return reports[0], err
 }
 
-// RunAll observes each selected profile and returns one report per profile.
+func (p profile) checkFilter(filter ginkgotypes.LabelFilter) func(Requirement) bool {
+	return func(req Requirement) bool {
+		level := RequiredLabel
+		if req.Optional() {
+			level = OptionalLabel
+		}
+		return filter([]string{req.ID, level, p.api, p.name, req.Feature})
+	}
+}
+
+func selectChecks(o Options, selected []profile) ([]profile, ginkgotypes.LabelFilter, error) {
+	// Feature claims and output mode apply to the original selection.
+	if err := validateOptions(o, selected); err != nil {
+		return selected, nil, err
+	}
+	filter, err := ginkgotypes.ParseLabelFilter(o.TestFilter)
+	if err != nil {
+		return selected, nil, fmt.Errorf("invalid test filter: %w", err)
+	}
+	// A single-profile run keeps its diagnostic report when no check matches.
+	if len(selected) > 1 && o.TestFilter != "" {
+		selected = slices.DeleteFunc(selected, func(p profile) bool {
+			return !slices.ContainsFunc(p.catalog, p.checkFilter(filter))
+		})
+		if len(selected) == 0 {
+			return nil, nil, errors.New("no checks selected")
+		}
+	}
+	for _, p := range selected {
+		if err := p.validateEnvironment(p.environment(o)); err != nil {
+			return selected, nil, err
+		}
+	}
+	return selected, filter, nil
+}
+
+// RunAll returns one report per profile with matching checks.
 func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 	o := defaults(options)
+	var filter ginkgotypes.LabelFilter
 	selected, invalid := selectProfiles(o)
 	if invalid != nil {
 		selected = registry[:1]
 	} else {
-		invalid = validateOptions(o, selected)
+		selected, filter, invalid = selectChecks(o, selected)
 	}
 	reports := make([]ConformanceReport, 0, len(selected))
 	errs := make([]error, 0, len(selected))
 	for _, p := range selected {
-		report, err := run(ctx, o, p, invalid)
+		report, err := run(ctx, o, p, filter, invalid)
 		reports = append(reports, report)
 		errs = append(errs, err)
 	}
@@ -299,7 +333,9 @@ type inputError struct{ error }
 func (e *inputError) Unwrap() error { return e.error }
 
 // run observes one profile; invalid is a setup error already found in the options.
-func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceReport, error) {
+func run(
+	ctx context.Context, o Options, p profile, filter ginkgotypes.LabelFilter, invalid error,
+) (ConformanceReport, error) {
 	report := newReport(o, p)
 	observing := false
 	abort := func(err error) (ConformanceReport, error) {
@@ -322,17 +358,7 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	if invalid != nil {
 		return failSetup(invalid)
 	}
-	filter, err := ginkgotypes.ParseLabelFilter(o.TestFilter)
-	if err != nil {
-		return failSetup(fmt.Errorf("invalid test filter: %w", err))
-	}
-	selected := func(req Requirement) bool {
-		level := RequiredLabel
-		if req.Optional() {
-			level = OptionalLabel
-		}
-		return filter([]string{req.ID, level, p.api, p.name, req.Feature})
-	}
+	selected := p.checkFilter(filter)
 	if !slices.ContainsFunc(p.catalog, selected) {
 		fillAll(Skipped, excludedByFilter)
 		return abort(errors.New("no checks selected"))
@@ -344,7 +370,7 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	}
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	o, err = connect(o)
+	o, err := connect(o)
 	if err != nil {
 		return failSetup(err)
 	}

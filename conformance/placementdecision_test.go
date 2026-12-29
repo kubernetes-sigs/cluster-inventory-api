@@ -967,6 +967,35 @@ func TestUnitPlacementDecisionSetup(t *testing.T) {
 	}
 }
 
+func TestUnitRunAllFiltersAcrossProfiles(t *testing.T) {
+	o, k, c := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.RunMode, o.ReportPerAPI = Development, true
+	o.TestFilter = PlacementDecisionAPI
+	o.Namespace = "" // Only the excluded ClusterProfile checks need this option.
+	reports, err := RunAll(t.Context(), o)
+	if err != nil || len(reports) != 1 || reports[0].Profiles[0].API != PlacementDecisionAPI {
+		t.Fatalf("expected only PlacementDecision, got %d reports, err=%v", len(reports), err)
+	}
+
+	o.Namespace, o.DecisionNamespace = testInventory, ""
+	o.TestFilter = ProducerProfile
+	reports, err = RunAll(t.Context(), o)
+	if err != nil || len(reports) != 1 || reports[0].Profiles[0].API != ClusterProfileAPI {
+		t.Fatalf("expected only ClusterProfile, got %d reports, err=%v", len(reports), err)
+	}
+
+	k.ClearActions()
+	c.ClearActions()
+	o.TestFilter = "NoSuchLabel"
+	if _, err = RunAll(t.Context(), o); err == nil || !strings.Contains(err.Error(), "no checks selected") {
+		t.Fatalf("expected no checks selected, got %v", err)
+	}
+	if len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+		t.Fatal("observed resources with no matching checks")
+	}
+}
+
 func TestUnitBothProfilesWritePerAPIReports(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
 	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
